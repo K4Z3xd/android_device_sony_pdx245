@@ -88,3 +88,6 @@ PRODUCT_PACKAGES += \
     FilesPrebuilt
 
 $(call inherit-product-if-exists, vendor/lineage-priv/keys/keys.mk)
+
+PRODUCT_ODM_PROPERTIES += \
+    ro.odm.service.fpscontroller.supported=true
