@@ -29,7 +29,7 @@ TARGET_KERNEL_CONFIG += vendor/sony/pdx245.config
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/vendor.prop
 
 # OTA
-TARGET_OTA_ASSERT_DEVICE := pdx245,XQ-EC54
+TARGET_OTA_ASSERT_DEVICE := pdx245,XQ-EC54,XQ-EC72
 
 # inherit from the proprietary version
 -include vendor/sony/pdx245/BoardConfigVendor.mk

@@ -1,0 +1,599 @@
+diff --git a/core/java/android/hardware/camera2/impl/CameraConstrainedHighSpeedCaptureSessionImpl.java b/core/java/android/hardware/camera2/impl/CameraConstrainedHighSpeedCaptureSessionImpl.java
+index 87553d8c4..26bec1eb6 100644
+--- a/core/java/android/hardware/camera2/impl/CameraConstrainedHighSpeedCaptureSessionImpl.java
++++ b/core/java/android/hardware/camera2/impl/CameraConstrainedHighSpeedCaptureSessionImpl.java
+@@ -100,8 +100,15 @@ public class CameraConstrainedHighSpeedCaptureSessionImpl
+ 
+         // Check the high speed video fps ranges for video size and find the min value from the list
+         // and assign it to previewFps which will be used to calculate the requestList size.
+-        Range<Integer>[] highSpeedFpsRanges = config.getHighSpeedVideoFpsRangesFor(
+-                SurfaceUtils.getSurfaceSize(outputSurfaces.iterator().next()));
++        Range<Integer>[] highSpeedFpsRanges;
++        try {
++            highSpeedFpsRanges = config.getHighSpeedVideoFpsRangesFor(
++                    SurfaceUtils.getSurfaceSize(outputSurfaces.iterator().next()));
++        } catch (IllegalArgumentException e) {
++            // Sony pdx245: first switch to 120fps may still carry a non-HFR preview size.
++            Log.w(TAG, "No HFR ranges for surface size, falling back to all HFR ranges", e);
++            highSpeedFpsRanges = config.getHighSpeedVideoFpsRanges();
++        }
+         Log.v(TAG, "High speed fps ranges: " + Arrays.toString(highSpeedFpsRanges));
+         int previewFps = Integer.MAX_VALUE;
+         for (Range<Integer> range : highSpeedFpsRanges) {
+diff --git a/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java b/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
+index 8d802c989..bfd30438e 100644
+--- a/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
++++ b/core/java/android/hardware/camera2/impl/CameraDeviceImpl.java
+@@ -1053,6 +1053,63 @@ public class CameraDeviceImpl extends CameraDevice
+             boolean configureSuccess = true;
+             CameraAccessException pendingException = null;
+             Surface input = null;
++            if (isConstrainedHighSpeed) {
++                StreamConfigurationMap hfrConfig = getCharacteristics().get(
++                        CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
++                Size[] hfrSizes = (hfrConfig != null) ? hfrConfig.getHighSpeedVideoSizes() : null;
++                if (hfrSizes != null && hfrSizes.length > 0) {
++                    List<Size> hfrSizeList = Arrays.asList(hfrSizes);
++                    double targetRatio = 16.0 / 9.0;
++                    for (OutputConfiguration outConfig : outputConfigurations) {
++                        Surface s = outConfig.getSurface();
++                        if (s != null && SurfaceUtils.isSurfaceForHwVideoEncoder(s)) {
++                            Size encSize = outConfig.getConfiguredSize();
++                            if (encSize != null && encSize.getHeight() > 0) {
++                                targetRatio = (double) encSize.getWidth() / encSize.getHeight();
++                                break;
++                            }
++                        }
++                    }
++                    Size targetHfrPreviewSize = null;
++                    Size smallestAny = null;
++                    for (Size hs : hfrSizes) {
++                        if (smallestAny == null ||
++                                (long) hs.getWidth() * hs.getHeight() <
++                                (long) smallestAny.getWidth() * smallestAny.getHeight()) {
++                            smallestAny = hs;
++                        }
++                        if (hs.getHeight() > 0) {
++                            double ratio = (double) hs.getWidth() / hs.getHeight();
++                            if (Math.abs(ratio - targetRatio) < 0.05) {
++                                if (targetHfrPreviewSize == null ||
++                                        (long) hs.getWidth() * hs.getHeight() <
++                                        (long) targetHfrPreviewSize.getWidth() *
++                                        targetHfrPreviewSize.getHeight()) {
++                                    targetHfrPreviewSize = hs;
++                                }
++                            }
++                        }
++                    }
++                    if (targetHfrPreviewSize == null) {
++                        targetHfrPreviewSize = smallestAny;
++                    }
++                    if (targetHfrPreviewSize != null) {
++                        for (OutputConfiguration outConfig : outputConfigurations) {
++                            Surface s = outConfig.getSurface();
++                            if (s != null && SurfaceUtils.isSurfaceForPreview(s)) {
++                                Size curSize = outConfig.getConfiguredSize();
++                                if (curSize != null && !hfrSizeList.contains(curSize)) {
++                                    Log.w(TAG, "HFR preview surface size " + curSize
++                                            + " not supported for HFR, overriding to "
++                                            + targetHfrPreviewSize);
++                                    outConfig.setOverrideConfiguredSize(targetHfrPreviewSize);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++
+             try {
+                 // configure streams and then block until IDLE
+                 configureSuccess = configureStreamsChecked(inputConfig, outputConfigurations,
+@@ -2088,6 +2145,9 @@ public class CameraDeviceImpl extends CameraDevice
+ 
+     private boolean checkSurfaceSizesCompatible(List<OutputConfiguration> outputConfigs) {
+         for (OutputConfiguration outputConfig : outputConfigs) {
++            if (outputConfig.hasOverrideConfiguredSize()) {
++                continue;
++            }
+             Size configuredSize = outputConfig.getConfiguredSize();
+             for (Surface surface : outputConfig.getSurfaces()) {
+                 Size surfaceSize = SurfaceUtils.getSurfaceSize(surface);
+diff --git a/core/java/android/hardware/camera2/params/OutputConfiguration.java b/core/java/android/hardware/camera2/params/OutputConfiguration.java
+index 35eeb19d8..1b7fec4a5 100644
+--- a/core/java/android/hardware/camera2/params/OutputConfiguration.java
++++ b/core/java/android/hardware/camera2/params/OutputConfiguration.java
+@@ -1237,6 +1237,21 @@ public final class OutputConfiguration implements Parcelable {
+         return mIsDeferredConfig;
+     }
+ 
++    /** @hide */
++    @Hide
++    public void setOverrideConfiguredSize(@Nullable Size size) {
++        mOverrideConfiguredSize = size;
++        if (size != null) {
++            mConfiguredSize = size;
++        }
++    }
++
++    /** @hide */
++    @Hide
++    public boolean hasOverrideConfiguredSize() {
++        return mOverrideConfiguredSize != null;
++    }
++
+     /**
+      * Update the configured surface size to the latest surface size.
+      * This function must be called right before any binder call sent to cameraserver
+@@ -1246,7 +1261,11 @@ public final class OutputConfiguration implements Parcelable {
+      */
+     @Hide
+     public void updateCachedSurfaceSize() {
+-       Surface surface = getSurface();
++        if (mOverrideConfiguredSize != null) {
++            mConfiguredSize = mOverrideConfiguredSize;
++            return;
++        }
++        Surface surface = getSurface();
+         if (surface != null) {
+             mConfiguredSize = SurfaceUtils.getSurfaceSize(surface);
+         }
+@@ -1656,6 +1675,7 @@ public final class OutputConfiguration implements Parcelable {
+         this.mConfiguredFormat = other.mConfiguredFormat;
+         this.mPublicFormat = other.mPublicFormat;
+         this.mConfiguredSize = other.mConfiguredSize;
++        this.mOverrideConfiguredSize = other.mOverrideConfiguredSize;
+         this.mConfiguredGenerationId = other.mConfiguredGenerationId;
+         this.mIsDeferredConfig = other.mIsDeferredConfig;
+         this.mIsShared = other.mIsShared;
+@@ -2123,6 +2143,7 @@ public final class OutputConfiguration implements Parcelable {
+ 
+     // The size, format, and dataspace of the surface when OutputConfiguration is created.
+     private Size mConfiguredSize;
++    private Size mOverrideConfiguredSize = null;
+     private final int mConfiguredFormat;
+     private int mConfiguredDataspace;
+     // The public facing format, a combination of mConfiguredFormat and mConfiguredDataspace
+diff --git a/core/java/android/hardware/camera2/utils/SurfaceUtils.java b/core/java/android/hardware/camera2/utils/SurfaceUtils.java
+index 474840ddc..e415e3394 100644
+--- a/core/java/android/hardware/camera2/utils/SurfaceUtils.java
++++ b/core/java/android/hardware/camera2/utils/SurfaceUtils.java
+@@ -349,6 +349,9 @@ public class SurfaceUtils {
+         if (packageName == null) {
+             return false;
+         }
++        if ("jp.co.sony.mc.cameraapp".equals(packageName)) {
++            return true;
++        }
+ 
+         String packageList = SystemProperties.get("persist.vendor.camera.privapp.list");
+ 
+diff --git a/core/java/android/hardware/display/DisplayManager.java b/core/java/android/hardware/display/DisplayManager.java
+index 5e7b02166..9b402059b 100644
+--- a/core/java/android/hardware/display/DisplayManager.java
++++ b/core/java/android/hardware/display/DisplayManager.java
+@@ -2175,6 +2175,28 @@ public final class DisplayManager {
+         mGlobal.requestMaxRefreshRate(displayId, maxRefreshRate);
+     }
+ 
++    /**
++     * Sony compatibility shim for DisplayBooster constant frame rate control.
++     * @hide
++     */
++    @Hide
++    public void setConstantFrameRate(int frameRate) {
++        if (DEBUG) {
++            Log.d(TAG, "setConstantFrameRate(" + frameRate + ") ignored (compat shim)");
++        }
++    }
++
++    /**
++     * Sony compatibility shim for DisplayBooster constant frame rate control.
++     * @hide
++     */
++    @Hide
++    public void clearConstantFrameRate() {
++        if (DEBUG) {
++            Log.d(TAG, "clearConstantFrameRate() ignored (compat shim)");
++        }
++    }
++
+     /**
+      * Gets the mapping between the doze brightness sensor values and brightness values. The doze
+      * brightness sensor is a light sensor used to determine the brightness while the device is
+diff --git a/core/java/android/util/BoostFramework.java b/core/java/android/util/BoostFramework.java
+new file mode 100644
+index 000000000..e050adf96
+--- /dev/null
++++ b/core/java/android/util/BoostFramework.java
+@@ -0,0 +1,56 @@
++/*
++ * Compatibility stub for Qualcomm BoostFramework used by Sony system apps.
++ */
++
++package android.util;
++
++import android.annotation.Hide;
++import android.content.Context;
++
++/** @hide */
++@Hide
++public class BoostFramework {
++    public BoostFramework() {}
++
++    public BoostFramework(Context context) {}
++
++    public BoostFramework(boolean isUntrustedDomain) {}
++
++    public BoostFramework(Context context, boolean isUntrustedDomain) {}
++
++    public int perfLockAcquire(int duration, int... list) {
++        return -1;
++    }
++
++    public int perfLockRelease() {
++        return -1;
++    }
++
++    public int perfLockReleaseHandler(int handle) {
++        return -1;
++    }
++
++    public int perfHint(int hint, String userDataStr) {
++        return -1;
++    }
++
++    public int perfHint(int hint, String userDataStr, int userData1, int userData2) {
++        return -1;
++    }
++
++    public int perfHint(int hint, String userDataStr, int userData1, int userData2, int type) {
++        return -1;
++    }
++
++    public int perfEvent(int eventId, String pkg_name) {
++        return -1;
++    }
++
++    public int perfEvent(int eventId, String pkg_name, int... list) {
++        return -1;
++    }
++
++    public String perfGetProp(String prop_name, String def_val) {
++        return def_val;
++    }
++}
+diff --git a/libs/input/SpriteController.cpp b/libs/input/SpriteController.cpp
+index b8913c04d..ef5246019 100644
+--- a/libs/input/SpriteController.cpp
++++ b/libs/input/SpriteController.cpp
+@@ -366,7 +366,9 @@ sp<SurfaceControl> SpriteController::obtainSurface(int32_t width, int32_t height
+         LOG(ERROR) << "Failed to get the parent surface for pointers on display " << displayId;
+     }
+ 
+-    int32_t createFlags = ISurfaceComposerClient::eHidden | ISurfaceComposerClient::eCursorWindow;
++    // Sony pdx245: SDM HWC rejects CURSOR composition (CURSOR->DEVICE every move), breaking
++    // validate-skip. Use a normal layer instead.
++    int32_t createFlags = ISurfaceComposerClient::eHidden;
+     if (!display_flags::show_cursor_on_secure_mirrors()) {
+         if (hideOnMirrored) {
+             createFlags |= ISurfaceComposerClient::eSkipScreenshot;
+@@ -546,18 +548,10 @@ void SpriteController::SpriteImpl::invalidateLocked(uint32_t dirty) {
+ }
+ 
+ uint32_t SpriteController::getBitmapFormat() {
+-    if (Surface::IsCursorPlaneCompatibilitySupported()) {
+-        return ANDROID_BITMAP_FORMAT_BGRA_8888;
+-    }
+-
+     return ANDROID_BITMAP_FORMAT_RGBA_8888;
+ }
+ 
+ PixelFormat SpriteController::getPixelFormat() {
+-    if (Surface::IsCursorPlaneCompatibilitySupported()) {
+-        return PIXEL_FORMAT_BGRA_8888;
+-    }
+-
+     return PIXEL_FORMAT_RGBA_8888;
+ }
+ 
+diff --git a/media/java/android/media/MediaCodecInfo.java b/media/java/android/media/MediaCodecInfo.java
+index 3605b6dc7..e1cce7723 100644
+--- a/media/java/android/media/MediaCodecInfo.java
++++ b/media/java/android/media/MediaCodecInfo.java
+@@ -1634,7 +1634,23 @@ public final class MediaCodecInfo {
+          *         and feature requests.
+          */
+         public final boolean isFormatSupported(MediaFormat format) {
+-            return mImpl.isFormatSupported(format);
++            if (mImpl.isFormatSupported(format)) {
++                return true;
++            }
++            if (format != null && format.containsKey(MediaFormat.KEY_BIT_RATE)) {
++                MediaFormat fallback = new MediaFormat(format);
++                fallback.removeKey(MediaFormat.KEY_BIT_RATE);
++                if (mImpl.isFormatSupported(fallback)) {
++                    return true;
++                }
++                if (fallback.containsKey(MediaFormat.KEY_LEVEL)) {
++                    fallback.removeKey(MediaFormat.KEY_LEVEL);
++                    if (mImpl.isFormatSupported(fallback)) {
++                        return true;
++                    }
++                }
++            }
++            return false;
+         }
+ 
+         /**
+diff --git a/media/java/android/media/MediaCodecList.java b/media/java/android/media/MediaCodecList.java
+index 5789ec60a..721a1b709 100644
+--- a/media/java/android/media/MediaCodecList.java
++++ b/media/java/android/media/MediaCodecList.java
+@@ -248,7 +248,13 @@ final public class MediaCodecList {
+      *         requests, or {@code null} if no such codec has been found.
+      */
+     public final String findEncoderForFormat(MediaFormat format) {
+-        return findCodecForFormat(true /* encoder */, format);
++        String name = findCodecForFormat(true /* encoder */, format);
++        if (name == null && format != null && format.containsKey(MediaFormat.KEY_BIT_RATE)) {
++            MediaFormat fallback = new MediaFormat(format);
++            fallback.removeKey(MediaFormat.KEY_BIT_RATE);
++            name = findCodecForFormat(true /* encoder */, fallback);
++        }
++        return name;
+     }
+ 
+     private String findCodecForFormat(boolean encoder, MediaFormat format) {
+diff --git a/services/core/java/com/android/server/am/ActivityManagerService.java b/services/core/java/com/android/server/am/ActivityManagerService.java
+index 71439d1be..28182e8db 100644
+--- a/services/core/java/com/android/server/am/ActivityManagerService.java
++++ b/services/core/java/com/android/server/am/ActivityManagerService.java
+@@ -9141,8 +9141,20 @@ public class ActivityManagerService extends IActivityManager.Stub
+ 
+     @Override
+     public void registerProcessObserver(IProcessObserver observer) {
+-        registerProcessObserverInternal(observer, ActivityManager.PROCESS_OBSERVER_DEFAULT,
+-                "registerProcessObserver()");
++        int flags = ActivityManager.PROCESS_OBSERVER_DEFAULT;
++        final int callingPid = Binder.getCallingPid();
++        final ProcessRecord caller;
++        synchronized (mPidsSelfLocked) {
++            caller = mPidsSelfLocked.get(callingPid);
++        }
++        if (caller != null && caller.processName != null
++                && (caller.processName.startsWith("com.sonymobile.")
++                        || caller.processName.startsWith("com.sony.")
++                        || caller.processName.startsWith("com.sonyericsson.")
++                        || caller.processName.startsWith("jp.co.sony."))) {
++            flags &= ~ActivityManager.PROCESS_OBSERVER_STARTED;
++        }
++        registerProcessObserverInternal(observer, flags, "registerProcessObserver()");
+     }
+ 
+     /**
+diff --git a/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java b/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java
+index d0499486d..e345cc999 100644
+--- a/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java
++++ b/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java
+@@ -595,6 +595,18 @@ public class PackageManagerServiceUtils {
+     public static boolean canJoinSharedUserId(@NonNull String packageName,
+             @NonNull SigningDetails packageSigningDetails,
+             @NonNull SharedUserSetting sharedUserSetting, @SharedUserIdJoinType int joinType) {
++        // Allow presigned Sony/Qualcomm/Dolby system packages to join sharedUserId cleanly
++        if (joinType == SHARED_USER_ID_JOIN_TYPE_SYSTEM
++                && (packageName.startsWith("com.sonymobile.")
++                        || packageName.startsWith("com.sonyericsson.")
++                        || packageName.startsWith("com.sony.")
++                        || packageName.startsWith("jp.co.sony.")
++                        || packageName.startsWith("com.dolby.")
++                        || packageName.startsWith("com.qualcomm.qtil.aptx")
++                        || packageName.equals("com.qti.qualcomm.deviceinfo"))) {
++            return true;
++        }
++
+         SigningDetails sharedUserSigningDetails = sharedUserSetting.getSigningDetails();
+         boolean capabilityGranted =
+                 packageSigningDetails.checkCapability(sharedUserSigningDetails, SHARED_USER_ID)
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index 382fb28e9..16c6470b5 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -550,6 +550,40 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+      */
+     volatile boolean mDeviceGoingToSleep;
+ 
++    // Sony Xperia hardware key settings (SemcSettings)
++    private volatile String mFocusedPackageName;
++    private volatile boolean mWakeUpOnKeyPress;
++    private volatile boolean mCameraShortPressScreenshot = true;
++    private volatile boolean mCameraLongPressEnabled = true;
++    private volatile boolean mCameraKeyLongPressHandled;
++    private volatile boolean mCameraKeyDownInteractive;
++    private volatile int mSonyWakeConsumedKeyCode = KeyEvent.KEYCODE_UNKNOWN;
++    private final Runnable mCameraKeyLongPressRunnable = new Runnable() {
++        @Override
++        public void run() {
++            mCameraKeyLongPressHandled = true;
++            if (!mPowerManager.isInteractive()) {
++                mPowerManager.wakeUp(SystemClock.uptimeMillis(),
++                        PowerManager.WAKE_REASON_CAMERA_LAUNCH, "android.policy:CAMERA_KEY");
++            }
++            final boolean keyguardActive = mKeyguardDelegate != null && mKeyguardDelegate.isShowing();
++            final Intent intent = new Intent(keyguardActive
++                    ? MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA_SECURE
++                    : MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA);
++            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++            startActivityAsUser(intent, UserHandle.CURRENT_OR_SELF);
++        }
++    };
++
++    private boolean isCameraAppInForeground() {
++        final String pkg = mFocusedPackageName;
++        if (pkg == null) {
++            return false;
++        }
++        return "jp.co.sony.mc.cameraapp".equals(pkg)
++                || pkg.toLowerCase(java.util.Locale.ROOT).contains("camera");
++    }
++
+     /**
+      * {@code true} if the {@link #mDefaultDisplay default display} is entering or was requested to
+      * enter a low-power state; {@code false otherwise}.
+@@ -978,6 +1012,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+             resolver.registerContentObserver(Settings.System.getUriFor(
+                     Settings.System.THREE_FINGER_GESTURE), false, this,
+                     UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.Secure.getUriFor(
++                    "wake_up_display_on_key_press_setting"), false, this,
++                    UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.Secure.getUriFor(
++                    "camera_short_press_gesture_enabled"), false, this,
++                    UserHandle.USER_ALL);
++            resolver.registerContentObserver(Settings.Secure.getUriFor(
++                    "camera_long_press_gesture_disabled"), false, this,
++                    UserHandle.USER_ALL);
+             updateSettings();
+         }
+ 
+@@ -3074,6 +3117,15 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     Settings.System.END_BUTTON_BEHAVIOR,
+                     Settings.System.END_BUTTON_BEHAVIOR_DEFAULT,
+                     UserHandle.USER_CURRENT);
++            mWakeUpOnKeyPress = Settings.Secure.getIntForUser(resolver,
++                    "wake_up_display_on_key_press_setting", 0,
++                    UserHandle.USER_CURRENT) != 0;
++            mCameraShortPressScreenshot = Settings.Secure.getIntForUser(resolver,
++                    "camera_short_press_gesture_enabled", 1,
++                    UserHandle.USER_CURRENT) != 0;
++            mCameraLongPressEnabled = Settings.Secure.getIntForUser(resolver,
++                    "camera_long_press_gesture_disabled", 0,
++                    UserHandle.USER_CURRENT) == 0;
+             mIncallPowerBehavior = Settings.Secure.getIntForUser(resolver,
+                     Settings.Secure.INCALL_POWER_BUTTON_BEHAVIOR,
+                     Settings.Secure.INCALL_POWER_BUTTON_BEHAVIOR_DEFAULT,
+@@ -4257,9 +4309,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+ 
+     @Override
+     public void onDefaultDisplayFocusChangedLw(WindowState newFocus) {
++        mFocusedPackageName = newFocus != null ? newFocus.getOwningPackage() : null;
+         if (mDisplayFoldController != null) {
+-            mDisplayFoldController.onDefaultDisplayFocusChanged(
+-                    newFocus != null ? newFocus.getOwningPackage() : null);
++            mDisplayFoldController.onDefaultDisplayFocusChanged(mFocusedPackageName);
+         }
+     }
+ 
+@@ -4749,6 +4801,34 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     + " policyFlags=" + Integer.toHexString(policyFlags));
+         }
+ 
++        // Sony: Wake up display on hardware keypress (Camera / Volume keys)
++        if (down && event.getRepeatCount() == 0 && interactive) {
++            mSonyWakeConsumedKeyCode = KeyEvent.KEYCODE_UNKNOWN;
++        }
++        if (mWakeUpOnKeyPress && !interactive && down
++                && (keyCode == KeyEvent.KEYCODE_VOLUME_UP
++                        || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
++                        || keyCode == KeyEvent.KEYCODE_FOCUS)) {
++            if (event.getRepeatCount() == 0) {
++                mSonyWakeConsumedKeyCode = keyCode;
++                mPendingWakeKey = keyCode;
++                wakeUpFromWakeKey(event, targetDisplayId);
++            }
++            return 0;
++        }
++        if (mSonyWakeConsumedKeyCode != KeyEvent.KEYCODE_UNKNOWN
++                && keyCode == mSonyWakeConsumedKeyCode) {
++            if (!down) {
++                mSonyWakeConsumedKeyCode = KeyEvent.KEYCODE_UNKNOWN;
++                mPendingWakeKey = PENDING_KEY_NULL;
++            }
++            return 0;
++        }
++        if (!interactive && down && mWakeUpOnKeyPress
++                && keyCode == KeyEvent.KEYCODE_CAMERA) {
++            isWakeKey = true;
++        }
++
+         // Basic policy based on interactive state.
+         int result;
+         if (interactive || (isInjected && !isWakeKey)) {
+@@ -5076,6 +5156,33 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                 break;
+             }
+ 
++            case KeyEvent.KEYCODE_CAMERA: {
++                final boolean inCameraApp = interactive && isCameraAppInForeground();
++                if (!inCameraApp && (mCameraLongPressEnabled || mCameraShortPressScreenshot)) {
++                    if (down) {
++                        if (event.getRepeatCount() == 0) {
++                            mCameraKeyDownInteractive = interactive;
++                            mCameraKeyLongPressHandled = false;
++                            if (mCameraLongPressEnabled) {
++                                mHandler.removeCallbacks(mCameraKeyLongPressRunnable);
++                                mHandler.postDelayed(mCameraKeyLongPressRunnable,
++                                        ViewConfiguration.getLongPressTimeout());
++                            }
++                        }
++                        result &= ~ACTION_PASS_TO_USER;
++                    } else {
++                        mHandler.removeCallbacks(mCameraKeyLongPressRunnable);
++                        if (mCameraKeyLongPressHandled || !mCameraKeyDownInteractive) {
++                            result &= ~ACTION_PASS_TO_USER;
++                        } else if (!canceled && interactive && mCameraShortPressScreenshot) {
++                            takeScreenshot(WindowManager.TAKE_SCREENSHOT_FULLSCREEN);
++                            result &= ~ACTION_PASS_TO_USER;
++                        }
++                    }
++                }
++                break;
++            }
++
+             case KeyEvent.KEYCODE_SOFT_SLEEP: {
+                 notifyKeyGestureCompletedOnActionUp(event,
+                         KeyGestureEvent.KEY_GESTURE_TYPE_SLEEP);
+diff --git a/services/core/java/com/android/server/wm/ActivityTaskManagerService.java b/services/core/java/com/android/server/wm/ActivityTaskManagerService.java
+index 6e76ede97..a3a56ab19 100644
+--- a/services/core/java/com/android/server/wm/ActivityTaskManagerService.java
++++ b/services/core/java/com/android/server/wm/ActivityTaskManagerService.java
+@@ -7586,20 +7586,7 @@ public class ActivityTaskManagerService extends IActivityTaskManager.Stub {
+                 }
+ 
+                 if (!isBuildConsistent) {
+-                    Slog.e(TAG, "Build fingerprint is not consistent, warning user");
+-                    mUiHandler.post(() -> {
+-                        if (mShowDialogs) {
+-                            AlertDialog d = new BaseErrorDialog(mUiContext);
+-                            d.getWindow().setType(WindowManager.LayoutParams.TYPE_SYSTEM_ERROR);
+-                            d.setCancelable(false);
+-                            d.setTitle(mUiContext.getText(R.string.android_system_label));
+-                            d.setMessage(mUiContext.getText(R.string.system_error_manufacturer));
+-                            d.setButton(DialogInterface.BUTTON_POSITIVE,
+-                                    mUiContext.getText(R.string.ok),
+-                                    mUiHandler.obtainMessage(DISMISS_DIALOG_UI_MSG, d));
+-                            d.show();
+-                        }
+-                    });
++                    Slog.w(TAG, "Build fingerprint is not consistent, suppressing manufacturer warning dialog");
+                 }
+             }
+             Trace.traceEnd(TRACE_TAG_WINDOW_MANAGER);
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index d578ea4fd..a4b28d74a 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -2960,10 +2960,10 @@ public final class SystemServer implements Dumpable {
+             mSystemServiceManager.startService(LineageHardwareService.class);
+             t.traceEnd();
+ 
+-            // LiveDisplay
+-            t.traceBegin("StartLiveDisplayService");
+-            mSystemServiceManager.startService(LiveDisplayService.class);
+-            t.traceEnd();
++            // LiveDisplay (disabled on Sony pdx245 — using stock SomcColorGamut / DisplayBooster)
++            // t.traceBegin("StartLiveDisplayService");
++            // mSystemServiceManager.startService(LiveDisplayService.class);
++            // t.traceEnd();
+ 
+             // CustomDeviceConfigService
+             t.traceBegin("StartCustomDeviceConfigService");
