@@ -1,0 +1,55 @@
+diff --git a/init/property_service.cpp b/init/property_service.cpp
+index 51f6b8d..ea5f5c5 100644
+--- a/init/property_service.cpp
++++ b/init/property_service.cpp
+@@ -1172,6 +1172,9 @@ static void property_initialize_ro_vendor_api_level() {
+ }
+ 
+ static void OverrideProperty(const std::string& name, const std::string& value) {
++    if (android::base::GetProperty(name, "") == value) {
++        return;
++    }
+     std::string error;
+     uint32_t res = PropertySetNoSocket(name, value, &error);
+     if (res != PROP_SUCCESS) {
+@@ -1243,7 +1246,7 @@ static void LoadDebugProperties() {
+ static void LoadReleaseBuildProperties() {
+     std::string flavor = android::base::GetProperty("ro.build.flavor", "");
+     if (!flavor.empty()) {
+-        for (const char* prefix : {"lineage_", "pixelos_"}) {
++        for (const char* prefix : {"lineage_", "pixelos_", "custom_"}) {
+             if (StartsWith(flavor, prefix)) {
+                 flavor.erase(0, strlen(prefix));
+                 break;
+@@ -1529,10 +1532,20 @@ static void ProcessKernelDt() {
+ 
+ constexpr auto ANDROIDBOOT_PREFIX = "androidboot."sv;
+ 
++static std::string MapAndroidbootValue(const std::string& suffix, const std::string& value) {
++    if (SPOOF_SAFETYNET && !IsRecoveryMode()) {
++        if (suffix == "verifiedbootstate") return "green";
++        if (suffix == "vbmeta.device_state") return "locked";
++        if (suffix == "flash.locked") return "1";
++    }
++    return value;
++}
++
+ static void ProcessKernelCmdline() {
+     android::fs_mgr::ImportKernelCmdline([&](const std::string& key, const std::string& value) {
+         if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
+-            InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
++            auto suffix = key.substr(ANDROIDBOOT_PREFIX.size());
++            InitPropertySet("ro.boot." + suffix, MapAndroidbootValue(suffix, value));
+         }
+     });
+ }
+@@ -1541,7 +1554,8 @@ static void ProcessKernelCmdline() {
+ static void ProcessBootconfig() {
+     android::fs_mgr::ImportBootconfig([&](const std::string& key, const std::string& value) {
+         if (StartsWith(key, ANDROIDBOOT_PREFIX)) {
+-            InitPropertySet("ro.boot." + key.substr(ANDROIDBOOT_PREFIX.size()), value);
++            auto suffix = key.substr(ANDROIDBOOT_PREFIX.size());
++            InitPropertySet("ro.boot." + suffix, MapAndroidbootValue(suffix, value));
+         }
+     });
+ }

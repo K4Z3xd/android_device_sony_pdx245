@@ -32,6 +32,7 @@ PRODUCT_BUILD_PROP_OVERRIDES := \
     SystemDevice=XQ-EC72 \
     SystemName=XQ-EC72 \
     BuildFingerprint=Sony/XQ-EC72/XQ-EC72:16/69.2.A.4.138/069002A004013801394738713:user/release-keys \
+    BuildSystemFingerprint=Sony/XQ-EC72/XQ-EC72:16/69.2.A.4.138/069002A004013801394738713:user/release-keys \
     BuildDesc="XQ-EC72-user 16 69.2.A.4.138 069002A004013801394738713 release-keys"
 
 PRODUCT_NAME := custom_pdx245
@@ -77,7 +78,9 @@ PRODUCT_SYSTEM_PROPERTIES += \
     ro.launcher.blur.appLaunch=0 \
     ro.mediacodec.min_sample_rate=7350 \
     ro.mediacodec.max_sample_rate=2822400 \
-    ro.audio.max_fast_tracks=16
+    ro.audio.max_fast_tracks=16 \
+    sys.enable.doze_mode=1 \
+    sys.enable_grip_rejection=0
 
 PRODUCT_SYSTEM_EXT_PROPERTIES += \
     ro.audio.ihaladaptervendorextension_enabled=true \
@@ -91,3 +94,28 @@ $(call inherit-product-if-exists, vendor/lineage-priv/keys/keys.mk)
 
 PRODUCT_ODM_PROPERTIES += \
     ro.odm.service.fpscontroller.supported=true
+
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.audio.spatializer_enabled=true \
+    ro.vendor.audio.frame_count_needed_constant=16384 \
+    ro.vendor.dolby.dax.version=DAX3_3.13.0.9_r1 \
+    vendor.360ra.effect=1 \
+    vendor.audio.dolby.ds2.enabled=false \
+    vendor.audio.dolby.ds2.hardbypass=false
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.perfagent.product.name=pdx245
+
+PRODUCT_SYSTEM_PROPERTIES += \
+    persist.service.xrfm.mode=1
+
+PRODUCT_SYSTEM_EXT_PROPERTIES += \
+    ro.sys.thermal.incoming_call=ON \
+    ro.sys.thermal.notify_5g_notification=ON \
+    ro.sys.thermal.notify_chargeoff=ON \
+    ro.sys.thermal.notify_iec_notification=ON \
+    ro.sys.thermal.notify_not_auto_dismiss=ON \
+    ro.sys.thermal.ambient_temperature_estimation_on=ON
+
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.audio.c2.preferred=true \
+    vendor.display.disable_3d_adaptive_tm=1

@@ -168,38 +168,104 @@ index 474840ddc..e415e3394 100644
          String packageList = SystemProperties.get("persist.vendor.camera.privapp.list");
  
 diff --git a/core/java/android/hardware/display/DisplayManager.java b/core/java/android/hardware/display/DisplayManager.java
-index 5e7b02166..9b402059b 100644
+index 5e7b02166..eee68cf6d 100644
 --- a/core/java/android/hardware/display/DisplayManager.java
 +++ b/core/java/android/hardware/display/DisplayManager.java
-@@ -2175,6 +2175,28 @@ public final class DisplayManager {
+@@ -2175,6 +2175,70 @@ public final class DisplayManager {
          mGlobal.requestMaxRefreshRate(displayId, maxRefreshRate);
      }
  
++    private boolean mConstantFrameRateActive = false;
++    private float mSavedMinRefreshRate = -1f;
++    private float mSavedPeakRefreshRate = -1f;
++
 +    /**
 +     * Sony compatibility shim for DisplayBooster constant frame rate control.
++     * Locks display min/peak refresh rate to {@code frameRate} Hz.
 +     * @hide
 +     */
 +    @Hide
 +    public void setConstantFrameRate(int frameRate) {
-+        if (DEBUG) {
-+            Log.d(TAG, "setConstantFrameRate(" + frameRate + ") ignored (compat shim)");
++        if (frameRate <= 0) {
++            clearConstantFrameRate();
++            return;
++        }
++        try {
++            final android.content.ContentResolver cr = mContext.getContentResolver();
++            if (!mConstantFrameRateActive) {
++                mSavedMinRefreshRate = android.provider.Settings.System.getFloat(
++                        cr, android.provider.Settings.System.MIN_REFRESH_RATE, 0f);
++                mSavedPeakRefreshRate = android.provider.Settings.System.getFloat(
++                        cr, android.provider.Settings.System.PEAK_REFRESH_RATE, 120f);
++                mConstantFrameRateActive = true;
++            }
++            android.provider.Settings.System.putFloat(
++                    cr, android.provider.Settings.System.MIN_REFRESH_RATE, (float) frameRate);
++            android.provider.Settings.System.putFloat(
++                    cr, android.provider.Settings.System.PEAK_REFRESH_RATE, (float) frameRate);
++            Log.i(TAG, "setConstantFrameRate(" + frameRate + ") applied");
++        } catch (SecurityException | IllegalArgumentException e) {
++            Log.w(TAG, "setConstantFrameRate(" + frameRate + ") failed: " + e.getMessage());
 +        }
 +    }
 +
 +    /**
 +     * Sony compatibility shim for DisplayBooster constant frame rate control.
++     * Restores display min/peak refresh rate saved prior to {@link #setConstantFrameRate(int)}.
 +     * @hide
 +     */
 +    @Hide
 +    public void clearConstantFrameRate() {
-+        if (DEBUG) {
-+            Log.d(TAG, "clearConstantFrameRate() ignored (compat shim)");
++        if (!mConstantFrameRateActive) {
++            return;
++        }
++        try {
++            final android.content.ContentResolver cr = mContext.getContentResolver();
++            if (mSavedMinRefreshRate >= 0f) {
++                android.provider.Settings.System.putFloat(
++                        cr, android.provider.Settings.System.MIN_REFRESH_RATE,
++                        mSavedMinRefreshRate);
++            }
++            if (mSavedPeakRefreshRate >= 0f) {
++                android.provider.Settings.System.putFloat(
++                        cr, android.provider.Settings.System.PEAK_REFRESH_RATE,
++                        mSavedPeakRefreshRate);
++            }
++            mConstantFrameRateActive = false;
++            Log.i(TAG, "clearConstantFrameRate() restored min=" + mSavedMinRefreshRate
++                    + " peak=" + mSavedPeakRefreshRate);
++        } catch (SecurityException | IllegalArgumentException e) {
++            Log.w(TAG, "clearConstantFrameRate() failed: " + e.getMessage());
 +        }
 +    }
 +
      /**
       * Gets the mapping between the doze brightness sensor values and brightness values. The doze
       * brightness sensor is a light sensor used to determine the brightness while the device is
+diff --git a/core/java/android/os/UserManager.java b/core/java/android/os/UserManager.java
+index 00a692dcb..3ca75d77f 100644
+--- a/core/java/android/os/UserManager.java
++++ b/core/java/android/os/UserManager.java
+@@ -3854,6 +3854,19 @@ public class UserManager {
+         return isUserTypePrivateProfile(getProfileType());
+     }
+ 
++    /**
++     * Compat shim for Sony Android 16 system apps (com.sonymobile.settings).
++     * @hide
++     */
++    @Hide
++    public boolean canAddPrivateProfile() {
++        try {
++            return canAddMoreProfilesToUser(USER_TYPE_PROFILE_PRIVATE, mUserId);
++        } catch (SecurityException e) {
++            return false;
++        }
++    }
++
+     /**
+      * Checks if the context user is an ephemeral user.
+      *
 diff --git a/core/java/android/util/BoostFramework.java b/core/java/android/util/BoostFramework.java
 new file mode 100644
 index 000000000..e050adf96
@@ -371,6 +437,270 @@ index 71439d1be..28182e8db 100644
      }
  
      /**
+diff --git a/services/core/java/com/android/server/display/color/ColorDisplayService.java b/services/core/java/com/android/server/display/color/ColorDisplayService.java
+index 44d2b7294..2764adb0f 100644
+--- a/services/core/java/com/android/server/display/color/ColorDisplayService.java
++++ b/services/core/java/com/android/server/display/color/ColorDisplayService.java
+@@ -60,6 +60,10 @@ import android.hardware.display.Time;
+ import android.net.Uri;
+ import android.opengl.Matrix;
+ import android.os.Binder;
++import android.os.IBinder;
++import android.os.Parcel;
++import android.os.RemoteException;
++import android.os.ServiceManager;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.Message;
+@@ -212,6 +216,8 @@ public final class ColorDisplayService extends SystemService {
+ 
+     private Spline mEvenDimmerSpline;
+     private boolean mEvenDimmerActivated;
++    private boolean mSomcDisplayCallbackRegistered;
++    private IBinder mSomcDisplayCallback;
+ 
+     public ColorDisplayService(Context context) {
+         this(context, new ReduceBrightColorsTintController());
+@@ -237,6 +243,7 @@ public final class ColorDisplayService extends SystemService {
+     public void onBootPhase(int phase) {
+         if (phase >= PHASE_BOOT_COMPLETED) {
+             mBootCompleted = true;
++            registerSomcAidlDisplayCallback();
+ 
+             // Register listeners now that boot is complete.
+             if (mCurrentUser != UserHandle.USER_NULL && mUserSetupObserver == null) {
+@@ -245,6 +252,231 @@ public final class ColorDisplayService extends SystemService {
+         }
+     }
+ 
++    private static final int LEVEL_COLOR_MATRIX_SOMC_WHITE_BALANCE =
++            DisplayTransformManager.LEVEL_COLOR_MATRIX_DISPLAY_WHITE_BALANCE + 1;
++    private static final int LEVEL_COLOR_MATRIX_SOMC_COLOR_MATRIX =
++            DisplayTransformManager.LEVEL_COLOR_MATRIX_DISPLAY_WHITE_BALANCE + 2;
++
++    private void registerSomcAidlDisplayCallback() {
++        if (mSomcDisplayCallbackRegistered) {
++            return;
++        }
++        try {
++            final IBinder disp = ServiceManager.checkService(
++                    "vendor.semc.hardware.aidldisplay.IDisplay/default");
++            if (disp == null) {
++                Slog.w(TAG, "Sony aidldisplay service not available yet, retrying");
++                mHandler.postDelayed(this::registerSomcAidlDisplayCallback, 3000);
++                return;
++            }
++            final String cbDescriptor = "vendor.semc.hardware.aidldisplay.IDisplayCallback";
++            final Binder callback = new Binder() {
++                @Override
++                protected boolean onTransact(int code, @NonNull Parcel data, @Nullable Parcel reply,
++                        int flags) throws RemoteException {
++                    if (code == INTERFACE_TRANSACTION) {
++                        if (reply != null) {
++                            reply.writeString(cbDescriptor);
++                        }
++                        return true;
++                    }
++                    if (code == 16777215) {
++                        data.enforceInterface(cbDescriptor);
++                        if (reply != null) {
++                            reply.writeNoException();
++                            reply.writeInt(2);
++                        }
++                        return true;
++                    }
++                    if (code == 16777214) {
++                        data.enforceInterface(cbDescriptor);
++                        if (reply != null) {
++                            reply.writeNoException();
++                            reply.writeString("8a41a5278c2917226c83553895f0ae1d2f4b126e");
++                        }
++                        return true;
++                    }
++                    if (code == IBinder.FIRST_CALL_TRANSACTION) {
++                        // onWhiteBalanceMatrixChanged(PccMatrix)
++                        data.enforceInterface(cbDescriptor);
++                        final int present = data.readInt();
++                        if (present != 0) {
++                            final int startPos = data.dataPosition();
++                            final int parcelableSize = data.readInt();
++                            final float r = MathUtils.constrain(data.readFloat(), 0.1f, 1.0f);
++                            final float g = MathUtils.constrain(data.readFloat(), 0.1f, 1.0f);
++                            final float b = MathUtils.constrain(data.readFloat(), 0.1f, 1.0f);
++                            if (parcelableSize >= 4) {
++                                data.setDataPosition(startPos + parcelableSize);
++                            }
++                            Slog.i(TAG, "Sony onWhiteBalanceMatrixChanged r=" + r
++                                    + " g=" + g + " b=" + b);
++                            mHandler.post(() -> {
++                                final DisplayTransformManager dtm =
++                                        getLocalService(DisplayTransformManager.class);
++                                if (dtm == null) {
++                                    return;
++                                }
++                                float outR = r;
++                                float outG = g;
++                                float outB = b;
++                                if (outR > 0.999f && outG > 0.999f && outB > 0.999f) {
++                                    // Fallback if MiscTA unit 4850 (mPccCoef) was unavailable:
++                                    // query primary PCC slider (tx 1) and apply Sony's gamma-2.2 curve.
++                                    final Parcel pData = Parcel.obtain();
++                                    final Parcel pReply = Parcel.obtain();
++                                    try {
++                                        pData.writeInterfaceToken(
++                                                "vendor.semc.hardware.aidldisplay.IDisplay");
++                                        disp.transact(IBinder.FIRST_CALL_TRANSACTION, pData, pReply, 0);
++                                        pReply.readException();
++                                        if (pReply.readInt() != 0) {
++                                            final int pStart = pReply.dataPosition();
++                                            final int pSize = pReply.readInt();
++                                            final float pR = MathUtils.constrain(
++                                                    pReply.readFloat(), 0.0f, 1.0f);
++                                            final float pG = MathUtils.constrain(
++                                                    pReply.readFloat(), 0.0f, 1.0f);
++                                            final float pB = MathUtils.constrain(
++                                                    pReply.readFloat(), 0.0f, 1.0f);
++                                            if (pSize >= 4) {
++                                                pReply.setDataPosition(pStart + pSize);
++                                            }
++                                            if (pR > 1e-4f || pG > 1e-4f || pB > 1e-4f) {
++                                                final double coef = 0.1921875; // 1/5 - 1/128
++                                                outR = MathUtils.constrain((float) Math.pow(
++                                                        Math.max(0.0, 1.0 - (pG + pB) * coef), 2.2),
++                                                        0.1f, 1.0f);
++                                                outG = MathUtils.constrain((float) Math.pow(
++                                                        Math.max(0.0, 1.0 - (pR + pB) * coef), 2.2),
++                                                        0.1f, 1.0f);
++                                                outB = MathUtils.constrain((float) Math.pow(
++                                                        Math.max(0.0, 1.0 - (pR + pG) * coef), 2.2),
++                                                        0.1f, 1.0f);
++                                                Slog.i(TAG, "Sony WB fallback from primary ("
++                                                        + pR + "," + pG + "," + pB + ") -> ("
++                                                        + outR + "," + outG + "," + outB + ")");
++                                            }
++                                        }
++                                    } catch (Throwable ft) {
++                                        Slog.w(TAG, "Sony WB fallback query failed", ft);
++                                    } finally {
++                                        pReply.recycle();
++                                        pData.recycle();
++                                    }
++                                }
++                                if (outR > 0.999f && outG > 0.999f && outB > 0.999f) {
++                                    dtm.setColorMatrix(LEVEL_COLOR_MATRIX_SOMC_WHITE_BALANCE, null);
++                                } else {
++                                    final float[] m = new float[16];
++                                    Matrix.setIdentityM(m, 0);
++                                    m[0] = outR;
++                                    m[5] = outG;
++                                    m[10] = outB;
++                                    dtm.setColorMatrix(LEVEL_COLOR_MATRIX_SOMC_WHITE_BALANCE, m);
++                                }
++                            });
++                        }
++                        if (reply != null) {
++                            reply.writeNoException();
++                        }
++                        return true;
++                    }
++                    if (code == IBinder.FIRST_CALL_TRANSACTION + 1) {
++                        // onColorMatrixChanged(PccMatrix3x3)
++                        data.enforceInterface(cbDescriptor);
++                        final int present = data.readInt();
++                        if (present != 0) {
++                            final int startPos = data.dataPosition();
++                            final int parcelableSize = data.readInt();
++                            final float m11 = data.readFloat();
++                            final float m12 = data.readFloat();
++                            final float m13 = data.readFloat();
++                            final float m21 = data.readFloat();
++                            final float m22 = data.readFloat();
++                            final float m23 = data.readFloat();
++                            final float m31 = data.readFloat();
++                            final float m32 = data.readFloat();
++                            final float m33 = data.readFloat();
++                            if (parcelableSize >= 4) {
++                                data.setDataPosition(startPos + parcelableSize);
++                            }
++                            Slog.i(TAG, "Sony onColorMatrixChanged diag=(" + m11
++                                    + "," + m22 + "," + m33 + ")");
++                            mHandler.post(() -> {
++                                final DisplayTransformManager dtm =
++                                        getLocalService(DisplayTransformManager.class);
++                                if (dtm == null) {
++                                    return;
++                                }
++                                final boolean isIdentity =
++                                        Math.abs(m11 - 1f) < 1e-4f && Math.abs(m22 - 1f) < 1e-4f
++                                        && Math.abs(m33 - 1f) < 1e-4f && Math.abs(m12) < 1e-4f
++                                        && Math.abs(m13) < 1e-4f && Math.abs(m21) < 1e-4f
++                                        && Math.abs(m23) < 1e-4f && Math.abs(m31) < 1e-4f
++                                        && Math.abs(m32) < 1e-4f;
++                                if (isIdentity) {
++                                    dtm.setColorMatrix(LEVEL_COLOR_MATRIX_SOMC_COLOR_MATRIX, null);
++                                } else {
++                                    final float[] m = new float[16];
++                                    Matrix.setIdentityM(m, 0);
++                                    m[0] = m11; m[4] = m12; m[8]  = m13;
++                                    m[1] = m21; m[5] = m22; m[9]  = m23;
++                                    m[2] = m31; m[6] = m32; m[10] = m33;
++                                    dtm.setColorMatrix(LEVEL_COLOR_MATRIX_SOMC_COLOR_MATRIX, m);
++                                }
++                            });
++                        }
++                        if (reply != null) {
++                            reply.writeNoException();
++                        }
++                        return true;
++                    }
++                    return super.onTransact(code, data, reply, flags);
++                }
++            };
++            callback.markVintfStability();
++            final Parcel data = Parcel.obtain();
++            final Parcel reply = Parcel.obtain();
++            try {
++                data.writeInterfaceToken("vendor.semc.hardware.aidldisplay.IDisplay");
++                data.writeStrongBinder(callback);
++                disp.transact(IBinder.FIRST_CALL_TRANSACTION + 5, data, reply, 0);
++                reply.readException();
++                mSomcDisplayCallback = callback;
++                mSomcDisplayCallbackRegistered = true;
++                disp.linkToDeath(() -> {
++                    Slog.w(TAG, "Sony aidldisplay died, scheduling re-register");
++                    mSomcDisplayCallbackRegistered = false;
++                    mSomcDisplayCallback = null;
++                    mHandler.postDelayed(this::registerSomcAidlDisplayCallback, 2000);
++                }, 0);
++                Slog.i(TAG, "Registered Sony IDisplayCallback (v2)");
++            } finally {
++                reply.recycle();
++                data.recycle();
++            }
++            // Call IDisplay.setup() (tx 12) to load MiscTA unit 4850 factory PCC & mPccCoef
++            final Parcel setupData = Parcel.obtain();
++            final Parcel setupReply = Parcel.obtain();
++            try {
++                setupData.writeInterfaceToken("vendor.semc.hardware.aidldisplay.IDisplay");
++                disp.transact(IBinder.FIRST_CALL_TRANSACTION + 11, setupData, setupReply, 0);
++                setupReply.readException();
++                final int setupStatus = setupReply.readInt();
++                Slog.i(TAG, "Sony IDisplay.setup() status=" + setupStatus);
++            } catch (Throwable st) {
++                Slog.w(TAG, "Sony IDisplay.setup() failed", st);
++            } finally {
++                setupReply.recycle();
++                setupData.recycle();
++            }
++        } catch (Throwable t) {
++            Slog.w(TAG, "Failed to register Sony IDisplayCallback", t);
++        }
++    }
++
++
+     @Override
+     public void onUserStarting(@NonNull TargetUser user) {
+         if (mCurrentUser == UserHandle.USER_NULL) {
 diff --git a/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java b/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java
 index d0499486d..e345cc999 100644
 --- a/services/core/java/com/android/server/pm/PackageManagerServiceUtils.java
@@ -395,7 +725,7 @@ index d0499486d..e345cc999 100644
          boolean capabilityGranted =
                  packageSigningDetails.checkCapability(sharedUserSigningDetails, SHARED_USER_ID)
 diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
-index 382fb28e9..16c6470b5 100644
+index 382fb28e9..3344e3838 100644
 --- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
 +++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
 @@ -550,6 +550,40 @@ public class PhoneWindowManager implements WindowManagerPolicy {
@@ -518,11 +848,24 @@ index 382fb28e9..16c6470b5 100644
          // Basic policy based on interactive state.
          int result;
          if (interactive || (isInjected && !isWakeKey)) {
-@@ -5076,6 +5156,33 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+@@ -5076,6 +5156,46 @@ public class PhoneWindowManager implements WindowManagerPolicy {
                  break;
              }
  
 +            case KeyEvent.KEYCODE_CAMERA: {
++                if (interactive && Settings.Global.getInt(
++                        mContext.getContentResolver(),
++                        "somc.detect_camera_key_action", 0) != 0) {
++                    if (down && event.getRepeatCount() == 0) {
++                        final Intent geIntent = new Intent(
++                                "com.sonymobile.gameenhancer.CAMERA_KEY_PRESS");
++                        geIntent.setPackage("com.sonymobile.gameenhancer");
++                        geIntent.addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
++                        mContext.sendBroadcastAsUser(geIntent, UserHandle.CURRENT);
++                    }
++                    result &= ~ACTION_PASS_TO_USER;
++                    break;
++                }
 +                final boolean inCameraApp = interactive && isCameraAppInForeground();
 +                if (!inCameraApp && (mCameraLongPressEnabled || mCameraShortPressScreenshot)) {
 +                    if (down) {
