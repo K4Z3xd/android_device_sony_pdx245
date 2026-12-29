@@ -329,7 +329,7 @@ index 000000000..e050adf96
 +    }
 +}
 diff --git a/libs/input/SpriteController.cpp b/libs/input/SpriteController.cpp
-index b8913c04d..ef5246019 100644
+index b8913c04d..bbf24349c 100644
 --- a/libs/input/SpriteController.cpp
 +++ b/libs/input/SpriteController.cpp
 @@ -366,7 +366,9 @@ sp<SurfaceControl> SpriteController::obtainSurface(int32_t width, int32_t height
@@ -343,7 +343,15 @@ index b8913c04d..ef5246019 100644
      if (!display_flags::show_cursor_on_secure_mirrors()) {
          if (hideOnMirrored) {
              createFlags |= ISurfaceComposerClient::eSkipScreenshot;
-@@ -546,18 +548,10 @@ void SpriteController::SpriteImpl::invalidateLocked(uint32_t dirty) {
+@@ -390,6 +392,7 @@ sp<SurfaceControl> SpriteController::obtainSurface(int32_t width, int32_t height
+     }
+     const status_t status = SurfaceComposerClient::Transaction()
+                                     .setCompositionFilterFlag(surfaceControl, flags)
++                                    .setTrustedOverlay(surfaceControl, true)
+                                     .apply();
+     if (status != OK) {
+         ALOGE("Error applying CompositionFilterFlag transaction: %d", status);
+@@ -546,18 +549,10 @@ void SpriteController::SpriteImpl::invalidateLocked(uint32_t dirty) {
  }
  
  uint32_t SpriteController::getBitmapFormat() {
