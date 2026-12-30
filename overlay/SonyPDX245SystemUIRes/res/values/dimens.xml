@@ -35,6 +35,6 @@
 
     <!-- Symmetrical status bar side padding matching stock Xperia 1 VI (12dp + 4dp = 16dp both sides) -->
     <dimen name="rounded_corner_content_padding">12dp</dimen>
-    <dimen name="status_bar_left_clock_starting_padding">7dp</dimen>
+    <dimen name="status_bar_left_clock_starting_padding">0dp</dimen>
 
 </resources>
