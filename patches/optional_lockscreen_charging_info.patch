@@ -1,0 +1,28 @@
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index d1caf68f6..718022872 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -678,6 +678,23 @@ public class KeyguardIndicationController {
+             String powerIndication = computePowerIndication();
+             if (DEBUG_CHARGING_SPEED) {
+                 powerIndication += ",  " + (mChargingWattage / 1000) + " mW";
++            } else if (mPowerPluggedIn && !mPowerCharged) {
++                BatteryManager bm = mContext.getSystemService(BatteryManager.class);
++                Intent battIntent = mContext.registerReceiver(null,
++                        new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
++                if (bm != null && battIntent != null) {
++                    int currRaw = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
++                    int voltMv = battIntent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
++                    int tempTenths = battIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
++                    int absCurr = Math.abs(currRaw);
++                    int currMa = absCurr > 10000 ? absCurr / 1000 : absCurr;
++                    if (currMa > 0 && voltMv > 0) {
++                        double watts = (currMa / 1000.0) * (voltMv / 1000.0);
++                        powerIndication += String.format(java.util.Locale.US,
++                                "\n%dmA · %.2fV · %.1fW · %.1f\u00B0C",
++                                currMa, voltMv / 1000.0, watts, tempTenths / 10.0);
++                    }
++                }
+             }
+ 
+             mKeyguardLogger.logUpdateBatteryIndication(powerIndication, mPowerPluggedIn);
